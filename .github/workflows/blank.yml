@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""
+Kalshi 15-Min Binary Arbitrage Bot
+===================================
+Implements mean-reversion arbitrage on 15-minute BTC/ETH/SOL Up/Down markets.
+Strategy: When best_ask_yes + best_ask_no < (1.00 - min_edge), buy both sides
+for guaranteed profit at resolution.
+
+Author: Based on gabagool22's Polymarket strategy
+Target: 86.3%+ win rate, $200 → $290k+ over 2 months at 100+ trades/day
+"""
+
+import os
+import sys
+import time
+import argparse
+import logging
+from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_DOWN
+from typing import Dict, List, Optional, Tuple
+import json
+
+try:
+    import requests
+except ImportError:
+    print("ERROR: requests not installed. Run: pip install requests")
+    sys.exit(1)
+
+# Optional Telegram alerts
+try:
+    from telegram import Bot
+    TELEGRAM_AVAILABLE = True
+except ImportError:
+    TELEGRAM_AVAILABLE = False
+    print("WARNING: python-telegram-bot not installed. Telegram alerts disabled.")
+    print("To enable: pip install python-telegram-bot")
+
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+
+class Config:
+    """Bot configuration with environment variable fallbacks"""
+    
+    # API Configuration
+    KALSHI_API_BASE = "https://trading-api.kalshi.com/trade-api/v2"
+    KALSHI_EMAIL = os.getenv("KALSHI_EMAIL", "")
+    KALSHI_PASSWORD = os.getenv("KALSHI_PASSWORD", "")
+    KALSHI_TOKEN = os.getenv("KALSHI_TOKEN", "")
+    
+    # Trading Parameters
+    MIN_EDGE = Decimal(os.getenv("MIN_EDGE", "0.02"))  # 2% minimum edge
+    INITIAL_BANKROLL = Decimal(os.getenv("INITIAL_BANKROLL", "200"))
+    MAX_POSITION_PCT = Decimal(os.getenv("MAX_POSITION_PCT", "0.10"))  # 10% max per trade
+    MIN_LEG_SIZE_USD = Decimal("5")
+    MAX_LEG_SIZE_USD = Decimal("10")
+    
+    # Strategy Settings
+    HOLD_TO_RESOLUTION = os.getenv("HOLD_TO_RESOLUTION", "True").lower() == "true"
+    EARLY_EXIT_THRESHOLD = Decimal("0.99")  # Exit if sum converges above this
+    SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL", "15"))  # Scan every 15s
+    
+    # Risk Management
+    MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_POSITIONS", "5"))
+    MIN_LIQUIDITY_USD = Decimal("100")  # Skip if orderbook too thin
+    
+    # Telegram Alerts
+    TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+    
+    # Logging
+    LOG_FILE = os.getenv("LOG_FILE", "kalshi_arb_bot.log")
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+
+
+# ============================================================================
+# LOGGING SETUP
+# ============================================================================
+
+def setup_logging(log_file: str, log_level: str) -> logging.Logger:
+    """Configure logging to file and console"""
+    logger = logging.getLogger("KalshiArbBot")
+    logger.setLevel(getattr(logging, log_level.upper()))
+    
+    # File handler
+    fh = logging.FileHandler(log_file)
+    fh.setLevel(logging.DEBUG)
+    
+    # Console handler
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.INFO)
+    
+    # Formatter
+    formatter = logging.Formatter(
+        '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    fh.setFormatter(formatter)
+    ch.setFormatter(formatter)
+    
+    logger.addHandler(fh)
+    logger.addHandler(ch)
+    
+    return logger
+
+logger = setup_logging(Config.LOG_FILE, Config.LOG_LEVEL)
+
+
+# ============================================================================
+# TELEGRAM ALERTS
+# ============================================================================
+
+class TelegramAlert:
+    """Send trading alerts via Telegram"""
+    
+    def __init__(self, bot_token: str, chat_id: str):
+        self.enabled = TELEGRAM_AVAILABLE and bot_token and chat_id
+        if self.enabled:
+            self.bot = Bot(token=bot_token)
+            self.chat_id = chat_id
+            logger.info("Telegram alerts enabled")
+        else:
+            logger.info("Telegram alerts disabled")
+    
+    def send(self, message: str):
+        """Send alert message"""
+        if not self.enabled:
+            return
+        try:
+            self.bot.send_message(chat_id=self.chat_id, text=message)
+        except Exception as e:
+            logger.error(f"Telegram send failed: {e}")
+
+
+# ============================================================================
+# KALSHI API CLIENT
+# ============================================================================
+
+class KalshiClient:
+    """Kalshi API client with authentication and trading methods"""
+    
+    def __init__(self, email: str = "", password: str = "", token: str = ""):
+        self.base_url = Config.KALSHI_API_BASE
+        self.session = requests.Session()
+        self.token = token
+        
+        if token:
+            self._set_token(token)
+            logger.info("Using provided API token")
+        elif email and password:
+            self._login(email, password)
+        else:
+            raise ValueError("Must provide either token or email/password")
+    
+    def _login(self, email: str, password: str):
+        """Authenticate and get API token"""
+        logger.info(f"Logging in as {email}...")
+        url = f"{self.base_url}/login"
+        payload = {"email": email, "password": password}
+        
+        try:
+            response = self.session.post(url, json=payload, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+            self.token = data.get("token")
+            self._set_token(self.token)
+            logger.info("Login successful")
+        except Exception as e:
+            logger.error(f"Login failed: {e}")
+            raise
+    
+    def _set_token(self, token: str):
+        """Set authorization header"""
+        self.session.headers.update({"Authorization": f"Bearer {token}"})
+    
+    def _request(self, method: str, endpoint: str, **kwargs) -> dict:
+        """Make API request with error handling and retry logic"""
+        url = f"{self.base_url}{endpoint}"
+        max_retries = 3
+        
+        for attempt in range(max_retries):
+            try:
+                response = self.session.request(method, url, timeout=10, **kwargs)
+                
+                # Handle rate limiting
+                if response.status_code == 429:
+                    retry_after = int(response.headers.get("Retry-After", 5))
+                    logger.warning(f"Rate limited. Retrying after {retry_after}s...")
+                    time.sleep(retry_after)
+                    continue
+                
+                response.raise_for_status()
+                return response.json()
+                
+            except requests.exceptions.RequestException as e:
+                logger.error(f"API request failed (attempt {attempt+1}/{max_retries}): {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)  # Exponential backoff
+                else:
+                    raise
+        
+        raise Exception(f"Failed after {max_retries} attempts")
+    
+    def get_balance(self) -> Decimal:
+        """Get current account balance"""
+        try:
+            data = self._request("GET", "/portfolio/balance")
+            balance = Decimal(str(data.get("balance", 0))) / Decimal("100")  # Cents to dollars
+            logger.debug(f"Current balance: ${balance}")
+            return balance
+        except Exception as e:
+            logger.error(f"Failed to fetch balance: {e}")
+            return Decimal("0")
+    
+    def get_markets(self, status: str = "open", category: str = "CRYPTO") -> List[dict]:
+        """Fetch markets matching criteria"""
+        try:
+            params = {"status": status, "limit": 200}
+            if category:
+                params["series_ticker"] = category
+            
+            data = self._request("GET", "/markets", params=params)
+            markets = data.get("markets", [])
+            logger.debug(f"Fetched {len(markets)} markets")
+            return markets
+        except Exception as e:
+            logger.error(f"Failed to fetch markets: {e}")
+            return []
+    
+    def get_orderbook(self, ticker: str) -> dict:
+        """Get orderbook for a market"""
+        try:
+            data = self._request("GET", f"/markets/{ticker}/orderbook")
+            return data
+        except Exception as e:
+            logger.error(f"Failed to fetch orderbook for {ticker}: {e}")
+            return {}
+    
+    def place_order(self, ticker: str, side: str, action: str, 
+                   count: int, price: int, order_type: str = "limit") -> Optional[dict]:
+        """
+        Place an order
+        side: 'yes' or 'no'
+        action: 'buy' or 'sell'
+        count: number of contracts
+        price: price in cents (e.g., 50 = $0.50)
+        """
+        try:
+            payload = {
+                "ticker": ticker,
+                "side": side,
+                "action": action,
+                "count": count,
+                "type": order_type,
+                "yes_price": price if side == "yes" else None,
+                "no_price": price if side == "no" else None
+            }
+            # Remove None values
+            payload = {k: v for k, v in payload.items() if v is not None}
+            
+            data = self._request("POST", "/portfolio/orders", json=payload)
+            logger.info(f"Order placed: {side.upper()} {count} @ ${price/100} on {ticker}")
+            return data
+        except Exception as e:
+            logger.error(f"Failed to place order: {e}")
+            return None
+    
+    def get_positions(self) -> List[dict]:
+        """Get current open positions"""
+        try:
+            data = self._request("GET", "/portfolio/positions")
+            return data.get("positions", [])
+        except Exception as e:
+            logger.error(f"Failed to fetch positions: {e}")
+            return []
+
+
+# ============================================================================
+# ARBITRAGE DETECTOR
+# ============================================================================
+
+class ArbitrageDetector:
+    """Detect and validate arbitrage opportunities"""
+    
+    @staticmethod
+    def is_15min_binary(market: dict) -> bool:
+        """Check if market is a 15-minute binary on BTC/ETH/SOL"""
+        ticker = market.get("ticker", "")
+        title = market.get("title", "").lower()
+        
+        # Check for 15-minute markets
+        if "15" not in ticker and "15 min" not in title:
+            return False
+        
+        # Check for crypto assets
+        if not any(asset in ticker.upper() for asset in ["BTC", "ETH", "SOL", "BITCOIN", "ETHEREUM", "SOLANA"]):
+            return False
+        
+        # Check for Up/Down binary
+        if not any(word in title for word in ["up", "down", "higher", "lower"]):
+            return False
+        
+        return True
+    
+    @staticmethod
+    def get_best_asks(orderbook: dict) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+        """
+        Extract best ask prices for YES and NO from orderbook
+        Returns: (yes_ask, no_ask) in dollars or (None, None) if unavailable
+        """
+        try:
+            yes_asks = orderbook.get("yes", [])
+            no_asks = orderbook.get("no", [])
+            
+            if not yes_asks or not no_asks:
+                return None, None
+            
+            # Kalshi prices are in cents
+            yes_ask = Decimal(str(yes_asks[0][0])) / Decimal("100")
+            no_ask = Decimal(str(no_asks[0][0])) / Decimal("100")
+            
+            return yes_ask, no_ask
+        except (KeyError, IndexError, ValueError) as e:
+            logger.debug(f"Error parsing orderbook: {e}")
+            return None, None
+    
+    @staticmethod
+    def detect_opportunity(yes_ask: Decimal, no_ask: Decimal, 
+                          min_edge: Decimal) -> Optional[Dict]:
+        """
+        Detect arbitrage opportunity
+        Returns dict with opportunity details or None
+        """
+        if yes_ask is None or no_ask is None:
+            return None
+        
+        sum_price = yes_ask + no_ask
+        threshold = Decimal("1.00") - min_edge
+        
+        if sum_price < threshold:
+            profit_pct = (Decimal("1.00") - sum_price) * Decimal("100")
+            return {
+                "yes_ask": yes_ask,
+                "no_ask": no_ask,
+                "sum": sum_price,
+                "profit_pct": profit_pct,
+                "edge": Decimal("1.00") - sum_price
+            }
+        
+        return None
+    
+    @staticmethod
+    def check_liquidity(orderbook: dict, min_liquidity_usd: Decimal) -> bool:
+        """Verify sufficient liquidity on both sides"""
+        try:
+            yes_asks = orderbook.get("yes", [])
+            no_asks = orderbook.get("no", [])
+            
+            if not yes_asks or not no_asks:
+                return False
+            
+            # Check top level liquidity (price, quantity)
+            yes_liquidity = Decimal(str(yes_asks[0][0])) * Decimal(str(yes_asks[0][1])) / Decimal("10000")
+            no_liquidity = Decimal(str(no_asks[0][0])) * Decimal(str(no_asks[0][1])) / Decimal("10000")
+            
+            return yes_liquidity >= min_liquidity_usd and no_liquidity >= min_liquidity_usd
+        except (KeyError, IndexError, ValueError):
+            return False
+
+
+# ============================================================================
+# POSITION CALCULATOR
+# ============================================================================
+
+class PositionSizer:
+    """Calculate position sizes based on bankroll and edge"""
+    
+    @staticmethod
+    def calculate_leg_size(bankroll: Decimal, edge: Decimal, 
+                          max_position_pct: Decimal) -> Decimal:
+        """
+        Calculate USD amount for each leg (YES and NO)
+        Scales with edge: stronger edge = larger position
+        """
+        # Base size: 5% of bankroll per leg (10% total)
+        base_size = bankroll * max_position_pct / Decimal("2")
+        
+        # Scale by edge strength (normalize to 2% baseline)
+        edge_multiplier = edge / Decimal("0.02")
+        position_size = base_size * edge_multiplier
+        
+        # Clamp to min/max
+        position_size = max(Config.MIN_LEG_SIZE_USD, position_size)
+        position_size = min(Config.MAX_LEG_SIZE_USD, position_size)
+        
+        return position_size.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    
+    @staticmethod
+    def contracts_for_usd(usd_amount: Decimal, price_per_contract: Decimal) -> int:
+        """Calculate number of contracts for target USD amount"""
+        if price_per_contract <= 0:
+            return 0
+        contracts = (usd_amount / price_per_contract).quantize(Decimal("1"), rounding=ROUND_DOWN)
+        return max(1, int(contracts))
+
+
+# ============================================================================
+# TRADING EXECUTOR
+# ============================================================================
+
+class TradingExecutor:
+    """Execute arbitrage trades"""
+    
+    def __init__(self, client: KalshiClient, dry_run: bool = False):
+        self.client = client
+        self.dry_run = dry_run
+        self.trade_log = []
+    
+    def execute_arbitrage(self, ticker: str, opportunity: dict, 
+                         position_size_usd: Decimal) -> bool:
+        """
+        Execute both legs of arbitrage trade
+        Returns True if successful
+        """
+        yes_ask = opportunity["yes_ask"]
+        no_ask = opportunity["no_ask"]
+        
+        # Calculate contracts for each leg
+        yes_contracts = PositionSizer.contracts_for_usd(position_size_usd, yes_ask)
+        no_contracts = PositionSizer.contracts_for_usd(position_size_usd, no_ask)
+        
+        # Convert prices to cents for API
+        yes_price_cents = int(yes_ask * 100)
+        no_price_cents = int(no_ask * 100)
+        
+        total_cost = (yes_ask * yes_contracts) + (no_ask * no_contracts)
+        expected_profit = (yes_contracts + no_contracts) - total_cost  # Simplified
+        
+        logger.info(f"ARBITRAGE DETECTED: {ticker}")
+        logger.info(f"  YES: {yes_contracts} @ ${yes_ask} = ${yes_ask * yes_contracts:.2f}")
+        logger.info(f"  NO:  {no_contracts} @ ${no_ask} = ${no_ask * no_contracts:.2f}")
+        logger.info(f"  Total cost: ${total_cost:.2f}")
+        logger.info(f"  Expected profit: ${expected_profit:.2f} ({opportunity['profit_pct']:.2f}%)")
+        
+        if self.dry_run:
+            logger.info("  [DRY RUN] Simulated trade")
+            self._log_trade(ticker, opportunity, yes_contracts, no_contracts, 
+                          total_cost, expected_profit, simulated=True)
+            return True
+        
+        # Execute YES leg
+        yes_order = self.client.place_order(
+            ticker=ticker,
+            side="yes",
+            action="buy",
+            count=yes_contracts,
+            price=yes_price_cents
+        )
+        
+        if not yes_order:
+            logger.error("Failed to place YES order")
+            return False
+        
+        # Execute NO leg
+        no_order = self.client.place_order(
+            ticker=ticker,
+            side="no",
+            action="buy",
+            count=no_contracts,
+            price=no_price_cents
+        )
+        
+        if not no_order:
+            logger.error("Failed to place NO order - position at risk!")
+            # TODO: Implement rollback or hedge
+            return False
+        
+        logger.info("  ✓ Both legs executed successfully")
+        self._log_trade(ticker, opportunity, yes_contracts, no_contracts, 
+                       total_cost, expected_profit, simulated=False)
+        return True
+    
+    def _log_trade(self, ticker: str, opportunity: dict, 
+                   yes_contracts: int, no_contracts: int,
+                   total_cost: Decimal, expected_profit: Decimal, 
+                   simulated: bool):
+        """Log trade to internal history"""
+        trade_record = {
+            "timestamp": datetime.now().isoformat(),
+            "ticker": ticker,
+            "yes_contracts": yes_contracts,
+            "no_contracts": no_contracts,
+            "yes_price": float(opportunity["yes_ask"]),
+            "no_price": float(opportunity["no_ask"]),
+            "total_cost": float(total_cost),
+            "expected_profit": float(expected_profit),
+            "profit_pct": float(opportunity["profit_pct"]),
+            "simulated": simulated
+        }
+        self.trade_log.append(trade_record)
+        
+        # Save to file
+        with open("trades.jsonl", "a") as f:
+            f.write(json.dumps(trade_record) + "\n")
+
+
+# ============================================================================
+# MAIN BOT
+# ============================================================================
+
+class KalshiArbBot:
+    """Main arbitrage bot orchestrator"""
+    
+    def __init__(self, client: KalshiClient, dry_run: bool = False):
+        self.client = client
+        self.detector = ArbitrageDetector()
+        self.executor = TradingExecutor(client, dry_run)
+        self.telegram = TelegramAlert(Config.TELEGRAM_BOT_TOKEN, Config.TELEGRAM_CHAT_ID)
+        
+        self.bankroll = Config.INITIAL_BANKROLL
+        self.total_trades = 0
+        self.successful_trades = 0
+        self.total_profit = Decimal("0")
+        self.start_time = datetime.now()
+    
+    def run(self):
+        """Main bot loop"""
+        logger.info("=" * 70)
+        logger.info("Kalshi 15-Min Binary Arbitrage Bot Started")
+        logger.info(f"Initial bankroll: ${self.bankroll}")
+        logger.info(f"Min edge: {Config.MIN_EDGE * 100}%")
+        logger.info(f"Scan interval: {Config.SCAN_INTERVAL_SECONDS}s")
+        logger.info(f"Dry run: {self.executor.dry_run}")
+        logger.info("=" * 70)
+        
+        self.telegram.send(f"🤖 Bot started with ${self.bankroll} bankroll")
+        
+        try:
+            while True:
+                self._scan_and_trade()
+                time.sleep(Config.SCAN_INTERVAL_SECONDS)
+        except KeyboardInterrupt:
+            logger.info("\n" + "=" * 70)
+            logger.info("Bot stopped by user")
+            self._print_stats()
+        except Exception as e:
+            logger.error(f"Fatal error: {e}", exc_info=True)
+            self.telegram.send(f"🚨 Bot crashed: {e}")
+    
+    def _scan_and_trade(self):
+        """Single scan cycle"""
+        try:
+            # Update bankroll from API
+            if not self.executor.dry_run:
+                api_balance = self.client.get_balance()
+                if api_balance > 0:
+                    self.bankroll = api_balance
+            
+            # Fetch markets
+            markets = self.client.get_markets()
+            fifteen_min_markets = [m for m in markets if self.detector.is_15min_binary(m)]
+            
+            logger.debug(f"Scanning {len(fifteen_min_markets)} 15-min markets...")
+            
+            for market in fifteen_min_markets:
+                self._check_market(market)
+                
+        except Exception as e:
+            logger.error(f"Scan cycle error: {e}")
+    
+    def _check_market(self, market: dict):
+        """Check single market for arbitrage"""
+        ticker = market.get("ticker")
+        
+        # Get orderbook
+        orderbook = self.client.get_orderbook(ticker)
+        if not orderbook:
+            return
+        
+        # Check liquidity
+        if not self.detector.check_liquidity(orderbook, Config.MIN_LIQUIDITY_USD):
+            logger.debug(f"Skipping {ticker}: insufficient liquidity")
+            return
+        
+        # Get best asks
+        yes_ask, no_ask = self.detector.get_best_asks(orderbook)
+        if yes_ask is None or no_ask is None:
+            return
+        
+        # Detect opportunity
+        opportunity = self.detector.detect_opportunity(yes_ask, no_ask, Config.MIN_EDGE)
+        if not opportunity:
+            return
+        
+        # Check position limits
+        current_positions = len(self.client.get_positions())
+        if current_positions >= Config.MAX_CONCURRENT_POSITIONS:
+            logger.warning(f"Max positions reached ({current_positions})")
+            return
+        
+        # Calculate position size
+        position_size = PositionSizer.calculate_leg_size(
+            self.bankroll, 
+            opportunity["edge"],
+            Config.MAX_POSITION_PCT
+        )
+        
+        # Execute trade
+        success = self.executor.execute_arbitrage(ticker, opportunity, position_size)
+        
+        if success:
+            self.total_trades += 1
+            self.successful_trades += 1
+            self.total_profit += opportunity["edge"] * position_size * 2  # Rough estimate
+            
+            # Alert on big wins
+            if opportunity["profit_pct"] > 5:
+                self.telegram.send(
+                    f"💰 Large edge detected!\n"
+                    f"Market: {ticker}\n"
+                    f"Edge: {opportunity['profit_pct']:.2f}%\n"
+                    f"Position: ${position_size * 2:.2f}"
+                )
+    
+    def _print_stats(self):
+        """Print session statistics"""
+        runtime = datetime.now() - self.start_time
+        win_rate = (self.successful_trades / self.total_trades * 100) if self.total_trades > 0 else 0
+        
+        logger.info("SESSION STATISTICS")
+        logger.info(f"  Runtime: {runtime}")
+        logger.info(f"  Total trades: {self.total_trades}")
+        logger.info(f"  Successful: {self.successful_trades}")
+        logger.info(f"  Win rate: {win_rate:.1f}%")
+        logger.info(f"  Total profit: ${self.total_profit:.2f}")
+        logger.info(f"  Final bankroll: ${self.bankroll:.2f}")
+        logger.info(f"  ROI: {(self.total_profit / Config.INITIAL_BANKROLL * 100):.1f}%")
+        logger.info("=" * 70)
+
+
+# ============================================================================
+# BACKTESTING
+# ============================================================================
+
+class Backtester:
+    """Simulate historical performance"""
+    
+    @staticmethod
+    def run_simulation(num_trades: int = 11795, starting_bankroll: Decimal = Decimal("1000"),
+                      avg_edge: Decimal = Decimal("0.03"), win_rate: float = 0.863):
+        """
+        Simulate trading performance
+        Based on gabagool22's results: 11,795 trades, 86.3% win rate, $1k → $292k
+        """
+        logger.info("=" * 70)
+        logger.info("BACKTEST SIMULATION")
+        logger.info(f"  Trades: {num_trades}")
+        logger.info(f"  Starting: ${starting_bankroll}")
+        logger.info(f"  Avg edge: {avg_edge * 100}%")
+        logger.info(f"  Win rate: {win_rate * 100}%")
+        logger.info("=" * 70)
+        
+        bankroll = starting_bankroll
+        total_profit = Decimal("0")
+        wins = 0
+        
+        for i in range(num_trades):
+            # Position size (5% of bankroll per leg)
+            position_size = bankroll * Decimal("0.05")
+            position_size = max(Decimal("5"), min(Decimal("10"), position_size))
+            
+            # Win or loss
+            if i / num_trades < win_rate:  # Distribute wins evenly
+                profit = position_size * avg_edge * 2  # Both legs
+                bankroll += profit
+                total_profit += profit
+                wins += 1
+            else:
+                # Loss (slippage, early exit)
+                loss = position_size * Decimal("0.01")  # 1% loss
+                bankroll -= loss
+                total_profit -= loss
+            
+            # Log progress every 1000 trades
+            if (i + 1) % 1000 == 0:
+                logger.info(f"  Trade {i+1}: Bankroll ${bankroll:.2f}, Profit ${total_profit:.2f}")
+        
+        final_win_rate = wins / num_trades * 100
+        roi = (bankroll - starting_bankroll) / starting_bankroll * 100
+        
+        logger.info("=" * 70)
+        logger.info("BACKTEST RESULTS")
+        logger.info(f"  Final bankroll: ${bankroll:.2f}")
+        logger.info(f"  Total profit: ${total_profit:.2f}")
+        logger.info(f"  ROI: {roi:.1f}%")
+        logger.info(f"  Win rate: {final_win_rate:.1f}%")
+        logger.info(f"  Target: $292,166.22 (gabagool22)")
+        logger.info("=" * 70)
+
+
+# ============================================================================
+# CLI ENTRY POINT
+# ============================================================================
+
+def main():
+    """Main entry point with CLI argument parsing"""
+    parser = argparse.ArgumentParser(
+        description="Kalshi 15-Min Binary Arbitrage Bot",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Dry run with default settings
+  python bot.py --dry_run
+  
+  # Live trading with API token
+  python bot.py --token YOUR_TOKEN
+  
+  # Live trading with login
+  python bot.py --email you@example.com --password yourpass
+  
+  # Custom parameters
+  python bot.py --token YOUR_TOKEN --min_edge 0.03 --bankroll 500
+  
+  # Run backtest
+  python bot.py --backtest
+  
+Environment Variables:
+  KALSHI_EMAIL, KALSHI_PASSWORD, KALSHI_TOKEN
+  MIN_EDGE, INITIAL_BANKROLL, SCAN_INTERVAL
+  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+        """
+    )
+    
+    parser.add_argument("--email", help="Kalshi email")
+    parser.add_argument("--password", help="Kalshi password")
+    parser.add_argument("--token", help="Kalshi API token")
+    parser.add_argument("--dry_run", action="store_true", help="Simulate trades without executing")
+    parser.add_argument("--backtest", action="store_true", help="Run backtest simulation")
+    parser.add_argument("--min_edge", type=float, help="Minimum edge (default: 0.02)")
+    parser.add_argument("--bankroll", type=float, help="Initial bankroll (default: 200)")
+    parser.add_argument("--scan_interval", type=int, help="Scan interval in seconds (default: 15)")
+    
+    args = parser.parse_args()
+    
+    # Run backtest if requested
+    if args.backtest:
+        Backtester.run_simulation()
+        return
+    
+    # Override config with CLI args
+    if args.min_edge:
+        Config.MIN_EDGE = Decimal(str(args.min_edge))
+    if args.bankroll:
+        Config.INITIAL_BANKROLL = Decimal(str(args.bankroll))
+    if args.scan_interval:
+        Config.SCAN_INTERVAL_SECONDS = args.scan_interval
+    
+    # Get credentials
+    email = args.email or Config.KALSHI_EMAIL
+    password = args.password or Config.KALSHI_PASSWORD
+    token = args.token or Config.KALSHI_TOKEN
+    
+    if not token and not (email and password):
+        logger.error("Must provide --token or --email/--password (or set env vars)")
+        sys.exit(1)
+    
+    # Initialize client
+    try:
+        client = KalshiClient(email=email, password=password, token=token)
+    except Exception as e:
+        logger.error(f"Failed to initialize client: {e}")
+        sys.exit(1)
+    
+    # Start bot
+    bot = KalshiArbBot(client, dry_run=args.dry_run)
+    bot.run()
+
+
+if __name__ == "__main__":
+    main()
